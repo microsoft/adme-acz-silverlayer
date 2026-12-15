@@ -398,7 +398,7 @@ python -m pip install -e ".[integration]"
 python -m unittest discover -s tests -p test_notebook_integration.py -q
 ```
 
-`.github/workflows/tests.yml` runs the unit, offline and fake-ADME integration tests on pull requests and pushes to `main`. It does not call a live ADME instance.
+`.github/workflows/tests.yml` runs the unit, offline and fake-ADME integration tests on pull requests and pushes to `main`. CI splits notebook mode tests by the first character after `test_` so the Spark/Delta scenarios can run in parallel within the 60-minute job limit. It does not call a live ADME instance.
 
 The `integration` extra constrains PySpark to `>=4.1,<4.2` and delta-spark to `>=4.2,<4.3`. Python 3.13 and Java 21 are the tested local/CI runtime; package extras do not install or pin Python or Java. Match the selected Fabric runtime when comparing performance, and use a compatible Spark/Delta release pair rather than independently upgrading either package.
 

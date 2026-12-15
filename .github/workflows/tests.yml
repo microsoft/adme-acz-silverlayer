@@ -26,8 +26,17 @@ jobs:
             files: "$(ls test_*.py | grep -Ev '^test_notebook_(.*integration|modes)' | sed 's/\\.py$//')"
           - name: Notebook run with synthetic data
             files: test_notebook_integration
-          - name: Notebook run modes (upsert, wide, inference, auth)
-            files: test_notebook_modes
+          # Split by the first letter after test_ to keep Spark/Delta runs under the job timeout.
+          - name: Notebook run modes (a-e)
+            files: test_notebook_modes -k '*.test_[a-e]*'
+          - name: Notebook run modes (f)
+            files: test_notebook_modes -k '*.test_f*'
+          - name: Notebook run modes (g-n)
+            files: test_notebook_modes -k '*.test_[g-n]*'
+          - name: Notebook run modes (o-r)
+            files: test_notebook_modes -k '*.test_[o-r]*'
+          - name: Notebook run modes (remaining)
+            files: test_notebook_modes -k '*.test_[!a-r]*'
           - name: Notebook run with TNO data and fake ADME
             files: test_notebook_tno_integration
             tno_cache: true
