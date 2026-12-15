@@ -37,8 +37,9 @@ def _has_relationships(plan: dict) -> bool:
 def _merge_plans(plans: list[dict], alternative: bool) -> dict:
     if not plans:
         return {"type": "json", "targets": None, "pattern": None}
+    annotations = _merge_relationship_annotations(plans, alternative)
     if not alternative and any(plan["type"] != "json" for plan in plans):
-        plans = [plan for plan in plans if plan["type"] != "json" or plan.get("variants") or plan.get("targets") is not None]
+        plans = [plan for plan in plans if plan["type"] != "json" or plan.get("variants")]
     types = {plan["type"] for plan in plans}
     if len(types) > 1:
         if not alternative:
@@ -62,7 +63,7 @@ def _merge_plans(plans: list[dict], alternative: bool) -> dict:
         elif any("variants" in plan for plan in plans):
             result["variants"] = [variant for plan in plans for variant in plan.get("variants", [plan])]
 
-    result.update(_merge_relationship_annotations(plans, alternative))
+    result.update(annotations)
     return result
 
 
@@ -151,7 +152,7 @@ def compile_schema(schema: dict, kind: str) -> dict:
                 declared_type = None
             else:
                 declared_type = types[0] if types else "null"
-        if declared_type is None:
+        elif declared_type is None:
             declared_type = "object" if "properties" in node else "array" if "items" in node else None
         if declared_type is not None:
             if declared_type not in {"object", "array", "string", "integer", "number", "boolean", "null", "json"}:

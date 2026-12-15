@@ -210,6 +210,8 @@ Use `VERSION_STRATEGY = "merge"` when consumers prefer one logical table across 
 
 When schemas cannot be resolved from the configured ADME schema service, `MISSING_SCHEMA_MODE = "skip"` records a schema-missing result and continues processing later kinds. Set `MISSING_SCHEMA_MODE = "infer"` only when best-effort output is acceptable: the notebook infers a temporary schema from the selected bronze payload, writes `schema_mode = "inferred"` in the manifest, and continues without claiming schema-certified output. Set `MISSING_SCHEMA_MODE = "fail"` when unresolved schemas should stop the run.
 
+Inference cannot establish that a relationship has been removed. If bridges are enabled and the group already has historical bridges, an unavailable schema stops the group instead of clearing links. Restore schema access and retry. Only committed runs determine which previously inferred kinds need full reprojection.
+
 The notebook does not fall back to the public OSDU data-definitions repository.
 
 Schema parsing supports common OSDU and private-schema variants, including `definitions`, `$defs`, local references through either form, nullable type arrays such as `["null", "string"]`, and nullable `anyOf`/`oneOf` branches.
@@ -227,6 +229,8 @@ Device-code authentication reuses its signed-in account and MSAL token cache wit
 ## Scalar relationship bridges
 
 For scalar top-level `data` fields declared with `x-osdu-relationship`, the parent retains its raw reference field and does not add duplicate `<field>__fk_id` or `<field>__fk_version` columns. With `WRITE_RELATIONSHIP_BRIDGES = True`, the pipeline writes one bridge table per source kind family, relationship path and declared target type, so consumers do not need to filter a shared bridge table to isolate a relationship.
+
+Nullable strings may use a type list, `anyOf`, or `oneOf`. A field with array or mixed non-null alternatives is not a scalar bridge source.
 
 Full-refresh and incremental bridge resolution use the original JSON field names in a shared narrow Bronze projection, independently of sanitized parent-column aliases. For example, `data__Primary-ID` and `data__Primary_ID` remain distinct. When bridge-name sanitization changes a field beyond lowercasing or preserving single internal underscores, the path component receives a deterministic 12-character SHA-256 suffix. Planning rejects any remaining collision between distinct relationships before publication.
 
@@ -260,11 +264,15 @@ By default, `INCREMENTAL_WATERMARK_COLUMN = "ingestTime"` uses the ACZ bronze up
 
 When watermark filtering is active, do not set `LIMIT` or `KIND_LIMITS`; the notebook rejects that combination because advancing a persistent watermark after a limited batch can skip unprocessed records. The filter includes rows equal to the previous maximum watermark value, so repeated runs may reprocess that boundary; merge-key upserts and deletes make this safe and allow late-arriving rows at that timestamp to be picked up.
 
+An unchanged parent batch at the boundary retains its `ingested_at` values without a new parent write. In merge mode, tombstone cleanup checks for active replacements across the entire schema family, even when only one schema version is selected. Deletes are scoped to the owning kind for parents, children, and bridges.
+
 Watermark capture assumes nondecreasing ingest timestamps and explicit inactive tombstones. Selected rows with null watermarks or unsupported watermark types fail before output writes. Strictly older updates and physical Bronze deletions require an authorized full refresh; a maximum timestamp is not a complete change log.
 
 ### Scoped full refresh
 
 `WRITE_MODE = "full_refresh"` replaces rows owned by the selected source kinds, preserving unselected kinds in shared tables. Existing outputs require `ALLOW_OVERWRITE = True`. Each parent/child replacement uses a Delta `replaceWhere` predicate on `osdu_kind`; bridges use `source_kind`. The replacement is atomic within one table, including an empty desired result, and retains compatible shared columns.
+
+A committed refresh resets checkpoints only for the kinds it rebuilt. An initially empty group can list planned bridge names in the manifest without creating those tables, even when another group publishes bridges.
 
 Historical ownership makes empty selected kinds discoverable even through wildcard selectors. Their existing parent, child, and enabled-bridge rows are cleared and reported with `schema_mode = "empty_refresh"`. Disabled bridges remain untouched. Schema and storage access must succeed: a failed read or missing schema never authorizes deletion. Historical output names must match the owning parent or relationship family. Planned outputs that have never been materialized allow repeated empty refreshes; a physically present child or bridge without its parent requires explicit metadata/schema repair or an isolated `TABLE_PREFIX`, not a blind overwrite. Missing ownership columns also require repair.
 
@@ -275,6 +283,8 @@ An ownership-namespace error reports the rejected table count, up to ten names, 
 Every execution reads one pinned Bronze Delta version for both source processing and target lookup. `silver_publication_attempts` records its source path/version, processing contract, selectors, and completion state. `silver_incremental_state` rows are eligible only for their matching context and a committed attempt. A full refresh invalidates earlier progress for that context.
 
 Processing identity includes the resolved source and destination, `TABLE_PREFIX`, output shape, version strategy, merge keys, inactive-record policy, watermark column and state table, manifest table, Spark session timezone, and projection contract. Checkpoint interpretation and schema-retry metadata must remain stable across retries. A new destination cannot borrow another destination's progress. Use a new `TABLE_PREFIX` when changing an established processing contract. Existing outputs with no recorded context require an authorized full refresh before upsert; legacy unscoped watermarks are not adopted.
+
+Each existing upsert target needs ownership recorded by a matching committed attempt or the specific attempt being replayed. Publishing another kind under the same prefix does not authorize adoption. A replay cannot commit if it skips a kind for which it previously recorded output ownership, even in `skip` mode.
 
 `silver_writer_guard` serializes cooperating notebook executions across the destination, including different prefixes and source selections. Acquisition uses a conditional Delta update and ownership verification. Contention or uncertain acquisition fails closed. Normal completion and handled failures release the guard; a terminated process can leave it held. The driver log records the owner identifier before acquisition. Before manually clearing that row, use the corresponding job/application evidence to verify that writer has stopped, and condition the update on the exact recorded owner identifier. Never clear a live or uncertain owner, and never drop the guard to bypass contention. Other applications that write these tables without acquiring the guard are outside this concurrency contract.
 
@@ -327,9 +337,9 @@ finally:
 | Snapshot | Pin one source Delta version before discovering kinds or reading records. |
 | Root grain | Preserve all source rows and columns, including `isActive`; identity is `(id, version)`. |
 | Latest | `_silver_is_latest` compares exact decimal versions across schema-version tables for each full ID. It is independent of deletion state. |
-| Projections | Resolve local schema references and compositions; add declared typed fields. Mixed-type alternatives and map-like objects retain JSON text; arrays inside opaque JSON do not create further child tables. |
+| Projections | Resolve local schema references and compositions; add declared typed fields. Mixed-type alternatives (including type lists with `items` or `properties`) and map-like objects retain JSON text; arrays inside opaque JSON do not create further child tables. |
 | Arrays | Generate children with full ancestry ordinals and explicit null-element state; duplicate/null occurrences are retained. Typed arrays are not repeated on normalized parents; the raw payload retains them for replay. |
-| Relationships | Use only `x-osdu-relationship`, declared patterns and target types. Explicit versions resolve exactly; unversioned references select latest available targets. |
+| Relationships | Use only `x-osdu-relationship`, declared patterns (including pattern-only `allOf` branches) and target types. Explicit versions resolve exactly; unversioned references select latest available targets. |
 | Diagnostics | Preserve raw references and distinguish resolved, deleted, unavailable, missing-version, invalid and absent targets. Local measurement pointers are not inferred as record references. |
 | Refresh | Full rebuild of the available source snapshot. It cannot reconstruct versions never exported by ACZ. |
 | Publication | Create new run-specific Delta tables, record commits, verify pinned read-backs and expose one successful run manifest. Existing outputs are never overwritten. |

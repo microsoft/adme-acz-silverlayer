@@ -59,6 +59,17 @@ class SchemaContractTests(unittest.TestCase):
                 result = json.loads(projected)["data"]["Value"]
                 self.assertEqual(json.loads(result) if result is not None else None, value)
 
+    def test_mixed_type_lists_with_structural_keywords_retain_json(self):
+        for declaration, structured in (
+            ({"type": ["string", "array"], "items": {"type": "integer"}}, [1, 2]),
+            ({"type": ["string", "object"], "properties": {"Count": {"type": "integer"}}}, {"Count": 1}),
+        ):
+            with self.subTest(declaration=declaration):
+                plan = compile_schema(schema_with({"Value": declaration}), KIND)
+                for value in ("text", structured):
+                    projected, _ = project_record({"data": {"Value": value}}, plan)
+                    self.assertEqual(json.loads(json.loads(projected)["data"]["Value"]), value)
+
     def test_mixed_coordinate_dimensions_remain_json(self):
         schema = schema_with({"Coordinates": {"oneOf": [
             {"type": "array", "items": {"type": "number"}},
@@ -216,6 +227,15 @@ class SchemaContractTests(unittest.TestCase):
                               ("test:master-data--Asset:b:", "invalid_reference")):
             _, references = project_record({"data": json.dumps({"Link": value})}, plan)
             self.assertEqual(references[0][-1], status)
+
+    def test_pattern_only_conjunct_restricts_a_typed_relationship(self):
+        plan = compile_schema(schema_with({"Link": {"allOf": [
+            {"type": "string", "x-osdu-relationship": TARGETS},
+            {"pattern": r"^test:master-data--Asset:a:[0-9]*$"},
+        ]}}), KIND)
+        for name, expected in (("a", "pending"), ("b", "invalid_reference")):
+            _, links = project_record({"data": {"Link": f"test:master-data--Asset:{name}:"}}, plan)
+            self.assertEqual(links[0][-1], expected)
 
     def test_unrestricted_relationship_alternative_does_not_inherit_a_pattern(self):
         reference = {"type": "string", "x-osdu-relationship": TARGETS}

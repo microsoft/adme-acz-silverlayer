@@ -947,6 +947,81 @@ class IncrementalConsistencyTests(NotebookIntegrationBase):
     def delta_version(self, table):
         return self.spark.sql(f"DESCRIBE HISTORY `{table}` LIMIT 1").first()["version"]
 
+    def test_nullable_scalar_alternatives_publish_only_string_relationships(self):
+        schema = copy.deepcopy(WELL_SCHEMA)
+        fields = schema["properties"]["data"]["allOf"][0]["properties"]
+        targets = fields.pop("FacilityTypeID")["x-osdu-relationship"]
+        for operator in ("anyOf", "oneOf"):
+            fields[operator] = {operator: [{"type": "null"}, {"type": "string"}], "x-osdu-relationship": targets}
+        fields["Mixed"] = {"anyOf": [{"type": "string"}, {"type": "integer"}], "x-osdu-relationship": targets}
+        fields["Array"] = {"oneOf": [{"type": "null"}, {"type": "array", "items": {"type": "string"}}],
+                           "x-osdu-relationship": targets}
+
+        def serve(namespace):
+            namespace["_adme_schema_get_json"] = lambda url, *args, **kwargs: (
+                [] if "latestVersion" in url else {"schema": schema}
+            )
+
+        link = self.TARGET_ID + ":"
+        write_bronze(self.spark, [row(self.SOURCE_ID, "1", {"anyOf": link, "oneOf": link, "Mixed": link}), self.target()])
+        namespace = run(self.spark, self.settings("nullable_"), configure=serve)
+        expected = {
+            namespace["relationship_bridge_table_name"](
+                WELL_KIND, name, "reference-data--FacilityType", "nullable_", "merge",
+            ) for name in ("anyOf", "oneOf")
+        }
+        self.assertEqual(expected, bridge_tables(namespace))
+        for table in expected:
+            self.assertEqual({(self.SOURCE_ID, "1", "1", "resolved")}, self.edges(table))
+
+    def test_overlapping_setup_preserves_manifest_and_unchanged_active_boundary(self):
+        settings = self.settings("overlap_")
+        parent = "overlap_osdu_wks_well"
+        write_bronze(self.spark, [self.source(), self.target()])
+        first = {}
+
+        def pause_before_acquisition(namespace):
+            acquire = namespace["_acquire_writer"]
+
+            def run_other_session_then_acquire(spark, owner):
+                run(spark, settings)
+                first["version"] = self.delta_version(parent)
+                first["rows"] = self.read(parent).collect()
+                first["run_id"] = self.read("silver_run_manifest").first().run_id
+                acquire(spark, owner)
+
+            namespace["_acquire_writer"] = run_other_session_then_acquire
+
+        run(self.spark, settings, configure=pause_before_acquisition)
+        runs = {record.run_id for record in self.read("silver_run_manifest").collect()}
+        self.assertIn(first["run_id"], runs)
+        self.assertEqual(2, len(runs))
+        self.assertEqual(first["version"], self.delta_version(parent))
+        self.assertEqual(first["rows"], self.read(parent).collect())
+
+    def test_unrelated_bootstrap_cannot_adopt_legacy_outputs(self):
+        settings = self.settings("legacy_")
+        parent = "legacy_osdu_wks_well"
+        write_bronze(self.spark, [self.source(), self.target(), row("other", "1", {}, kind=WELLBORE_KIND)])
+        self.spark.sql(f"CREATE TABLE {parent} USING DELTA AS SELECT id, version FROM osducatalog WHERE kind = '{WELL_KIND}'")
+        run(self.spark, {**settings, "KINDS": [WELLBORE_KIND]})
+        version = self.delta_version(parent)
+        with self.assertRaisesRegex(RuntimeError, "no verified processing context"):
+            run(self.spark, settings)
+        self.assertEqual(version, self.delta_version(parent))
+        self.assertEqual(0, self.read("silver_publication_attempts").where("status = 'started'").count())
+
+    def test_selective_refresh_only_resets_rebuilt_checkpoints(self):
+        settings = self.settings("scoped_", KINDS=[WELL_KIND, WELLBORE_KIND])
+        write_bronze(self.spark, [
+            self.source(), self.target(), row("other", "1", {}, kind=WELLBORE_KIND, ingest=LATER),
+        ])
+        run(self.spark, settings)
+        context = self.read("scoped_state").first().context_id
+        refreshed = run(self.spark, {**settings, "WRITE_MODE": "full_refresh", "KINDS": [WELL_KIND]})
+        state = refreshed["load_incremental_watermark_state"](self.spark, None, "ingestTime", context_id=context)
+        self.assertEqual({WELLBORE_KIND: "2026-02-01 00:00:00"}, state)
+
     def test_invalid_record_identities_fail_before_output_mutation(self):
         from pyspark.sql import functions as F
 
@@ -1123,6 +1198,7 @@ class IncrementalConsistencyTests(NotebookIntegrationBase):
     def assert_live_replacement_survives(self, watermark_mode):
         prefix = f"replacement_{watermark_mode}_"
         settings = self.settings(prefix, MERGE_KEY_COLUMNS=["id"], INCREMENTAL_WATERMARK_MODE=watermark_mode)
+        revision = WELL_KIND.rsplit(":", 1)[0] + ":2.0.0"
         write_bronze(self.spark, [self.source(), self.target()])
         initial = run(self.spark, settings)
         bridge = self.bridge(initial)
@@ -1132,8 +1208,10 @@ class IncrementalConsistencyTests(NotebookIntegrationBase):
         )
         write_bronze(self.spark, [
             row(self.SOURCE_ID, "2", {"FacilityName": "Replacement", "FacilityTypeID": self.TARGET_ID + ":",
-                                     "NameAliases": [{"AliasName": "Replacement"}]}, ingest=LATER),
+                                     "NameAliases": [{"AliasName": "Replacement"}]}, kind=revision, ingest=LATER),
         ], mode="append")
+        run(self.spark, {**settings, "KINDS": [WELL_KIND, revision]})
+        self.assertEqual({(self.SOURCE_ID, "2", "1", "resolved")}, self.edges(bridge))
         run(self.spark, settings)
         self.assertEqual({(self.SOURCE_ID, "2")}, keys(self.read(prefix + "osdu_wks_well")))
         children = self.read(prefix + "osdu_wks_well___namealiases").collect()
@@ -1199,16 +1277,24 @@ class IncrementalConsistencyTests(NotebookIntegrationBase):
         prefix = f"empty_initial_{output_mode}_"
         settings = self.settings(prefix, WRITE_MODE="full_refresh", OUTPUT_MODE=output_mode)
         parent = prefix + "osdu_wks_well"
-        for _ in range(2):
+        for index in range(4):
+            if index == 2:
+                write_bronze(self.spark, [
+                    row("other", "1", {"FacilityTypeID": self.TARGET_ID + ":"}, kind=WELLBORE_KIND),
+                ], mode="append")
+                settings["KINDS"] = [WELL_KIND, WELLBORE_KIND]
             namespace = run(self.spark, settings)
-            self.assertEqual(["success"], [result.status for result in namespace["results"]])
-            self.assertEqual(["empty_refresh"], [result.schema_mode for result in namespace["results"]])
+            results = {result.kind: result for result in namespace["results"]}
+            self.assertEqual("success", results[WELL_KIND].status)
+            self.assertEqual("empty_refresh", results[WELL_KIND].schema_mode)
             self.assertFalse(self.spark.catalog.tableExists(parent))
-            bridges = bridge_tables(namespace)
+            bridges = bridge_tables(namespace, WELL_KIND)
             self.assertTrue(bridges)
             self.assertTrue(all(not self.spark.catalog.tableExists(table) for table in bridges))
+            if WELLBORE_KIND in settings["KINDS"]:
+                self.assertEqual({("other", "1", "1", "resolved")}, self.edges(self.bridge(namespace, WELLBORE_KIND)))
         attempts = self.read("silver_publication_attempts").select("status").collect()
-        self.assertEqual(["committed", "committed"], [record.status for record in attempts])
+        self.assertEqual(["committed"] * 4, [record.status for record in attempts])
         bridge = next(iter(bridges))
         retained = [(self.SOURCE_ID + ":1", self.TARGET_ID + ":1", WELL_KIND, "resolved", "fixture-run")]
         self.spark.createDataFrame(
@@ -1314,9 +1400,12 @@ class IncrementalConsistencyTests(NotebookIntegrationBase):
                     )
 
     def test_failed_finalization_replays_retained_snapshot_before_newer_input(self):
-        for failure_stage in ("parent", "child_delete", "child_append", "bridge", "metadata", "supersede"):
+        for failure_stage in ("parent", "child_append", "bridge", "metadata", "supersede"):
             with self.subTest(failure_stage=failure_stage):
                 self.assert_publication_failure_recovery(failure_stage)
+
+    def test_replay_cannot_skip_a_partially_replaced_child(self):
+        self.assert_publication_failure_recovery("child_delete")
 
     def assert_publication_failure_recovery(self, failure_stage):
         prefix = f"retry_{failure_stage}_"
@@ -1381,6 +1470,10 @@ class IncrementalConsistencyTests(NotebookIntegrationBase):
         self.assertEqual("Attempt", self.read(parent_table).first().data__FacilityName)
         if failure_stage == "child_delete":
             self.assertEqual(0, self.read(child_table).count())
+            with self.assertRaisesRegex(RuntimeError, "previously owned kinds"):
+                run(self.spark, settings, missing_kinds=[WELL_KIND])
+            self.assertEqual(pending, self.read("silver_publication_attempts").where("status = 'started'").collect())
+            self.assertEqual(state, self.read(prefix + "state").collect())
         write_bronze(self.spark, [
             row("test:well:later-arrival", "1", {"FacilityName": "Later schema"}, kind=revision, ingest=LATEST),
         ], mode="append")
@@ -1438,11 +1531,31 @@ class IncrementalConsistencyTests(NotebookIntegrationBase):
         ])
         inferred = run(self.spark, settings, missing_kinds=[WELL_KIND])
         self.assertEqual(["success"], [result.status for result in inferred["results"]])
+
+        def fail_reprojection(namespace):
+            namespace["_upsert_changed_output"] = mock.Mock(side_effect=OSError("Injected parent failure"))
+
+        with self.assertRaisesRegex(RuntimeError, "Injected parent failure"):
+            run(self.spark, settings, configure=fail_reprojection)
         available = run(self.spark, settings)
+        self.assertEqual(2, available["results"][0].records_processed)
         self.assertEqual({(self.SOURCE_ID, "1", "1", "resolved")}, self.edges(self.bridge(available)))
         self.assertEqual({(self.SOURCE_ID, "1"), ("test:well:boundary", "1")},
                          keys(self.read("inference_retry_osdu_wks_well")))
         self.assertEqual("Original", self.read("inference_retry_osdu_wks_well___namealiases").first().AliasName)
+
+    def test_inference_cannot_retire_previously_resolved_bridges(self):
+        settings = self.settings("inference_links_", MISSING_SCHEMA_MODE="infer")
+        write_bronze(self.spark, [self.source(), self.target(), row("boundary", "1", {}, ingest=LATER)])
+        initial = run(self.spark, settings)
+        bridge = self.bridge(initial)
+        version = self.delta_version(bridge)
+        with self.assertRaisesRegex(RuntimeError, "inference cannot establish relationship retirement"):
+            run(self.spark, settings, missing_kinds=[WELL_KIND])
+        self.assertEqual(version, self.delta_version(bridge))
+        self.assertEqual({(self.SOURCE_ID, "1", "1", "resolved")}, self.edges(bridge))
+        run(self.spark, settings)
+        self.assertEqual({(self.SOURCE_ID, "1", "1", "resolved")}, self.edges(bridge))
 
     def test_null_or_invalid_selected_watermarks_fail_before_output_mutation(self):
         for label, value in (("null", None), ("invalid", "not-a-timestamp")):
